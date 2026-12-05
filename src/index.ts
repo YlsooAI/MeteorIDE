@@ -71,7 +71,7 @@ Usage
   meteor models                   List available models
   meteor auth set <api-key>             Store your API key
   meteor auth set-openrouter <key>     Store OpenRouter API key
-  meteor auth set-outrun <key>         Store Outrun API key (for Sunlight 2.1)
+  meteor auth set-outrun <key>         Store Outrun API key
   meteor auth set-apinex <key>         Store Apinex API key
   meteor auth set-tokenrouter <key>     Store TokenRouter API key
   meteor auth set-orcarouter <key>      Store OrcaRouter API key
@@ -84,10 +84,11 @@ Modes
   Plan    read-only investigation — no files are written (--plan / --read-only)
 
 Models
-  sunlight-2.1      Sunlight 2.1   (default)
+  glm-5.4           Mercur 1.0     (default)
+  gpt-6.2-astra     astra Jupiter 1.0
 
 Options
-  -m, --model <model>      Model (sunlight-2.1)
+  -m, --model <model>      Model (glm-5.4 or gpt-6.2-astra)
   -r, --reasoning <effort> Reasoning effort (default, minimal, low, medium, high, xhigh)
   -s, --system <text>      Override the system prompt
       --cwd <dir>          Workspace root directory (default: current directory)

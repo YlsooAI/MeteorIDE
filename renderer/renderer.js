@@ -559,12 +559,105 @@ function statusReady() {
   return workspace ? `ready · ${workspace.name} · ${workspace.files.size} files` : "ready";
 }
 
+/* ── Persistent task state ── */
+let taskPhase = "idle";
+let taskDetail = "Start a task to see progress and verification";
+let taskStartedAt = 0;
+let taskToolCount = 0;
+let taskChangeCount = 0;
+let taskTestCount = 0;
+let phaseBeforeApproval = "planning";
+let activeStop = null;
+
+const TASK_PHASE_LABELS = {
+  idle: "Ready",
+  planning: "Planning",
+  waiting: "Waiting for approval",
+  editing: "Editing",
+  testing: "Testing",
+  done: "Done",
+  failed: "Failed",
+  stopped: "Stopped",
+};
+
+function setTaskPhase(phase, detail) {
+  taskPhase = phase;
+  taskDetail = detail || "";
+  const root = document.getElementById("task-state");
+  const phaseEl = document.getElementById("task-phase");
+  const detailEl = document.getElementById("task-detail");
+  if (root) root.dataset.phase = phase;
+  if (phaseEl) phaseEl.textContent = TASK_PHASE_LABELS[phase] || phase;
+  if (detailEl) { detailEl.textContent = taskDetail; detailEl.title = taskDetail; }
+  updateTaskControls();
+}
+
+function updateTaskControls() {
+  const stop = document.getElementById("task-stop");
+  const retry = document.getElementById("task-retry");
+  const review = document.getElementById("task-review");
+  const revert = document.getElementById("task-revert");
+  const checkpoint = document.querySelector(".turn-checkpoint:not(.reverted)");
+  const hasDiff = !!checkpoint && (!!checkpoint.querySelector(".diff-wrap") || taskChangeCount > 0 || !!document.querySelector(".file-change,.diff-wrap"));
+  if (stop) stop.hidden = !busy;
+  if (retry) retry.hidden = taskPhase !== "failed";
+  if (review) review.hidden = taskPhase === "waiting" || busy || !hasDiff;
+  if (revert) {
+    revert.hidden = taskPhase === "waiting" || busy || !checkpoint;
+    revert.disabled = !checkpoint;
+  }
+}
+
 function setBusy(v) {
   busy = v;
   els.statusLeft.textContent = v ? "streaming…" : "ready";
   els.statusLeft.classList.toggle("busy", v);
   if (els.modelSelect) els.modelSelect.disabled = v;
   if (els.reasoningSelect) els.reasoningSelect.disabled = v;
+  updateTaskControls();
+}
+
+function stopActiveStream() {
+  const stop = activeStop;
+  activeStop = null;
+  if (stop) stop();
+  else setBusy(false);
+}
+
+function reviewLatestDiff() {
+  const target = document.querySelector(".file-change.open") || document.querySelector(".file-change") || document.querySelector(".turn-checkpoint");
+  if (!target) return;
+  let diff = target.querySelector(".diff-wrap,.tool-diff,.fc-preview");
+  if (!diff && target.classList.contains("file-change")) {
+    const expand = target.querySelector(".fc-expand");
+    expand?.click();
+    diff = target.querySelector(".diff-wrap,.tool-diff,.fc-preview");
+  }
+  if (diff?.classList.contains("hidden")) diff.classList.remove("hidden");
+  const scrollTarget = diff || document.querySelector(".tool-diff,.diff-wrap:not(.hidden)") || target;
+  scrollTarget.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+}
+
+function revertLatestTurn() {
+  document.querySelector(".turn-checkpoint:not(.reverted) .turn-checkpoint-btn.danger")?.click();
+}
+
+function retryLastTask() {
+  // Renderer hook installed by sendCurrent. Keeping retry separate avoids
+  // accidentally submitting a partial message or duplicating attachments.
+  window.dispatchEvent(new CustomEvent("meteor:retry-last-task"));
+}
+
+function isTestCommand(command = "") {
+  return /(?:^|[\s;&|])(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|typecheck|lint|check|build))\b/i.test(command)
+    || /(?:^|[\s;&|])(?:npx\s+)?(?:vitest|jest|pytest|tsc|eslint|playwright\s+test|cargo\s+test|go\s+test)\b/i.test(command)
+    || /(?:^|[\s;&|])(?:make|cargo|go)\s+(?:test|check|build|lint)\b/i.test(command);
+}
+function formatUnifiedDiff(oldText, newText, maxLines = 100) {
+  const lines = diffLines(oldText, newText);
+  const changed = lines.filter((line) => line.type !== "equal");
+  const shown = changed.slice(0, maxLines).map((line) => `${line.type === "add" ? "+" : line.type === "del" ? "−" : " "} ${line.text}`);
+  return `--- current\n+++ proposed\n${shown.join("\n")}${changed.length > maxLines ? `\n… ${changed.length - maxLines} more changed lines` : ""}`;
 }
 
 function inlineFormat(s) {
@@ -1054,7 +1147,7 @@ async function applyUndoEntry(entry) {
     } catch {}
     workspace.files.delete(entry.deletePath);
     const moved = tabs.find((x) => x.rel === entry.deletePath);
-    if (moved) closeTab(moved.id, true);
+    if (moved) await closeTab(moved.id, true);
   }
   if (entry.oldContent !== null && entry.oldContent !== undefined && entry.path) {
     await window.meteorAPI.writeWorkspaceFile({ root: workspace.root, relPath: entry.path, content: entry.oldContent });
@@ -1107,24 +1200,49 @@ function recordTurnCheckpointChanges(structured, turnChanges) {
   }
 }
 
-function buildTurnCheckpointBar(turnChanges) {
+function buildTurnCheckpointBar(turnChanges, testRuns = []) {
   const entries = [...turnChanges.values()];
-  if (!entries.length) return null;
-  const bar = document.createElement("div");
-  bar.className = "turn-checkpoint";
+  const bar = document.createElement("section");
+  bar.className = "turn-checkpoint task-completion";
+  bar.setAttribute("aria-label", "Task completion");
 
+  const main = document.createElement("div");
+  main.className = "turn-checkpoint-main";
   const info = document.createElement("span");
   info.className = "turn-checkpoint-info";
   const paths = entries.map((e) => e.deletePath || e.path).filter(Boolean);
-  info.textContent = `Checkpoint · ${entries.length} file${entries.length === 1 ? "" : "s"} changed`;
+  info.textContent = entries.length
+    ? `Done · ${entries.length} file${entries.length === 1 ? "" : "s"} changed`
+    : "Done · no workspace files changed";
   info.title = paths.join("\n");
+  main.append(info);
+
+  const actions = document.createElement("div");
+  actions.className = "turn-checkpoint-actions";
+  const review = document.createElement("button");
+  review.type = "button";
+  review.className = "turn-checkpoint-btn";
+  review.textContent = "Review diff";
+  review.hidden = !entries.length;
+  review.addEventListener("click", () => reviewLatestDiff());
+  actions.append(review);
 
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = "turn-checkpoint-btn";
+  btn.className = "turn-checkpoint-btn danger";
+  btn.hidden = !entries.length || !workspace;
   btn.innerHTML = `${ICONS.undo}<span>Revert turn</span>`;
   btn.addEventListener("click", async () => {
     if (!workspace || btn.disabled) return;
+    const confirmed = await window.confirmDialog({
+      title: "Revert this turn?",
+      message: `Restore ${entries.length} changed file${entries.length === 1 ? "" : "s"} to their state before this task. Your current edits in those files will be overwritten.`,
+      preview: paths.join("\n"),
+      previewLabel: "Files to restore",
+      confirmLabel: "Revert turn",
+      danger: true,
+    });
+    if (!confirmed) return;
     btn.disabled = true;
     btn.textContent = "Reverting…";
     let failed = 0;
@@ -1143,13 +1261,42 @@ function buildTurnCheckpointBar(turnChanges) {
       bar.classList.add("reverted");
       info.textContent = `Reverted ${entries.length} file${entries.length === 1 ? "" : "s"} from this turn`;
       btn.textContent = "Reverted";
+      setTaskPhase("done", `Reverted ${entries.length} file${entries.length === 1 ? "" : "s"}`);
     } else {
       btn.disabled = false;
       btn.innerHTML = `${ICONS.undo}<span>Retry revert</span>`;
     }
+    updateTaskControls();
   });
+  if (entries.length) actions.append(btn);
+  main.append(actions);
+  bar.append(main);
 
-  bar.append(info, btn);
+  const verification = document.createElement("div");
+  verification.className = "turn-checkpoint-verification";
+  if (testRuns.length) {
+    const passed = testRuns.filter((t) => t.ok).length;
+    const failed = testRuns.length - passed;
+    verification.textContent = `Verification: ${passed} passed · ${failed} failed · ${testRuns.length} check${testRuns.length === 1 ? "" : "s"}`;
+  } else {
+    verification.textContent = "Verification: no test or build command was run";
+  }
+  bar.append(verification);
+
+  if (entries.length) {
+    const files = document.createElement("details");
+    files.className = "turn-files";
+    const summary = document.createElement("summary");
+    summary.textContent = "Changed files";
+    const list = document.createElement("ul");
+    for (const path of paths) {
+      const item = document.createElement("li");
+      item.textContent = path;
+      list.append(item);
+    }
+    files.append(summary, list);
+    bar.append(files);
+  }
   return bar;
 }
 
@@ -1249,10 +1396,17 @@ function scheduleWorkspaceRefresh() {
   }, 250);
 }
 
-function closeWorkspace() {
+async function closeWorkspace() {
   if (!workspace) return;
   const dirtyRels = tabs.filter((t) => t.rel && t.buffer !== t.savedContent);
-  if (dirtyRels.length > 0 && !confirm(`Discard unsaved edits in ${dirtyRels.length} workspace file(s)?`)) return;
+  if (dirtyRels.length > 0 && !(await window.confirmDialog({
+    title: "Discard unsaved edits?",
+    message: `You have unsaved edits in ${dirtyRels.length} workspace file${dirtyRels.length === 1 ? "" : "s"}. Closing will discard them.`,
+    preview: dirtyRels.map((t) => t.rel || t.name).join("\n"),
+    previewLabel: "Unsaved files",
+    confirmLabel: "Discard and close",
+    danger: true,
+  }))) return;
   window.meteorAPI.closeWorkspace?.();
   workspace = null;
   collapsedDirs.clear();
@@ -1551,7 +1705,7 @@ function renderTree() {
       row.style.paddingLeft = 6 + depth * 12 + 12 + "px";
       row.innerHTML = `<span class="tree-icon">·</span><span>${esc(fname)}</span>`;
       row.title = f.content === null ? `${rel} — ${f.skipReason}` : `${rel} — ${f.size} chars`;
-      row.addEventListener("click", () => openWorkspaceFile(rel));
+      row.addEventListener("click", async () => { await openWorkspaceFile(rel); });
       container.append(row);
     }
   };
@@ -1571,11 +1725,17 @@ function renderTree() {
   }
 }
 
-function openWorkspaceFile(rel, contentOverride) {
+async function openWorkspaceFile(rel, contentOverride) {
   const content = contentOverride !== undefined ? contentOverride : (workspace.files.get(rel)?.content ?? "");
   let t = tabs.find((x) => x.rel === rel);
   if (t) {
-    if (t.buffer !== t.savedContent && t.buffer !== content && !confirm(`Discard unsaved edits in ${rel}?`)) return;
+    if (t.buffer !== t.savedContent && t.buffer !== content && !(await window.confirmDialog({
+      title: "Discard unsaved edits?",
+      message: `Opening ${rel} will discard your unsaved changes.`,
+      preview: rel,
+      confirmLabel: "Discard changes",
+      danger: true,
+    }))) return;
   } else {
     t = { id: ++tabSeq, name: rel.split("/").pop(), rel, absPath: null, buffer: content, savedContent: content };
     tabs.push(t);
@@ -1604,11 +1764,17 @@ function activateTab(id) {
   renderTree();
 }
 
-function closeTab(id, force = false) {
+async function closeTab(id, force = false) {
   const idx = tabs.findIndex((t) => t.id === id);
   if (idx === -1) return;
   const t = tabs[idx];
-  if (!force && t.buffer !== t.savedContent && !confirm(`Discard unsaved edits in ${t.rel || t.name}?`)) return;
+  if (!force && t.buffer !== t.savedContent && !(await window.confirmDialog({
+    title: "Discard unsaved edits?",
+    message: `Closing ${t.rel || t.name} will discard your unsaved changes.`,
+    preview: t.rel || t.name,
+    confirmLabel: "Discard and close",
+    danger: true,
+  }))) return;
   tabs.splice(idx, 1);
   if (activeTabId === id) {
     const next = tabs[Math.min(idx, tabs.length - 1)];
@@ -1649,9 +1815,9 @@ function renderTabs() {
     close.className = "tab-close";
     close.innerHTML = ICONS.close;
     close.title = "close";
-    close.addEventListener("click", (e) => {
+    close.addEventListener("click", async (e) => {
       e.stopPropagation();
-      closeTab(t.id);
+      await closeTab(t.id);
     });
     el.append(close);
     el.title = t.rel || t.absPath || t.name;
@@ -1668,7 +1834,13 @@ async function openFile() {
   const name = res.filePath.split("/").pop() || res.filePath;
   let t = tabs.find((x) => x.absPath === res.filePath);
   if (t) {
-    if (t.buffer !== t.savedContent && !confirm(`Discard unsaved edits in ${t.name}?`)) return;
+    if (t.buffer !== t.savedContent && !(await window.confirmDialog({
+      title: "Discard unsaved edits?",
+      message: `Opening another file will discard your unsaved changes in ${t.name}.`,
+      preview: t.name,
+      confirmLabel: "Discard changes",
+      danger: true,
+    }))) return;
     t.buffer = res.content;
     t.savedContent = res.content;
     activateTab(t.id);
@@ -1892,9 +2064,10 @@ function setBuildMode(mode) {
   localStorage.setItem("meteor:buildMode", buildMode);
   document.querySelectorAll("#mode-seg [data-mode]").forEach((b) => {
     b.classList.toggle("active", b.dataset.mode === buildMode);
+    b.setAttribute("aria-pressed", String(b.dataset.mode === buildMode));
   });
   const hint = document.getElementById("mode-hint");
-  if (hint) hint.textContent = buildMode === "plan" ? "plan — preview only" : "build — writes files";
+  if (hint) hint.textContent = buildMode === "plan" ? "Plan · no workspace edits" : "Build · edits applied in workspace";
   const chk = document.getElementById("chk-auto");
   if (chk) {
     chk.disabled = buildMode === "plan";
@@ -1907,12 +2080,23 @@ async function applyEdit(edit) {
   if (!workspace || !edit.path) return false;
   const old = workspace.files.get(edit.path)?.content ?? null;
   try {
+    if (old !== null) {
+      const confirmed = await window.confirmDialog({
+        title: `Overwrite ${edit.path}?`,
+        message: "Review the proposed changes. The current version will remain available through Undo and Revert turn.",
+        preview: formatUnifiedDiff(old, edit.content),
+        previewLabel: "Current → proposed",
+        confirmLabel: "Overwrite file",
+        danger: true,
+      });
+      if (!confirmed) return false;
+    }
     if (old !== null) pushUndo(edit.path, old);
     await window.meteorAPI.writeWorkspaceFile({ root: workspace.root, relPath: edit.path, content: edit.content });
     edit.applied = true;
     workspace.files.set(edit.path, { path: edit.path, content: edit.content, size: edit.content.length });
     renderTree();
-    openWorkspaceFile(edit.path, edit.content);
+    await openWorkspaceFile(edit.path, edit.content);
     addMsg("system", `✓ wrote ${edit.path}`);
     refreshGitStatus();
     return true;
@@ -2000,7 +2184,7 @@ function buildEditBlock(edit) {
   // click header toggles diff (unless apply button clicked)
   let diffWrap = null;
   let expanded = false;
-  const toggleExpand = () => {
+  const toggleExpand = async () => {
     if (!edit.path || !workspace) return;
     expanded = !expanded;
     expand.innerHTML = expanded ? ICONS.chevronDown : ICONS.chevronRight;
@@ -2020,12 +2204,12 @@ function buildEditBlock(edit) {
       diffWrap.classList.remove("hidden");
       box.append(diffWrap);
       // auto open in editor on expand
-      openWorkspaceFile(edit.path, edit.content);
+      await openWorkspaceFile(edit.path, edit.content);
     }
   };
-  head.addEventListener("click", (e) => {
+  head.addEventListener("click", async (e) => {
     if (e.target === btn || btn.contains(e.target)) return;
-    toggleExpand();
+    await toggleExpand();
   });
   // apply
   btn.addEventListener("click", async (e) => {
@@ -2047,10 +2231,10 @@ function buildEditBlock(edit) {
     }
   });
   // open file on name click (also toggle)
-  nameWrap.addEventListener("click", (e) => {
+  nameWrap.addEventListener("click", async (e) => {
     e.stopPropagation();
-    if (edit.path && workspace) openWorkspaceFile(edit.path, edit.content);
-    toggleExpand();
+    if (edit.path && workspace) await openWorkspaceFile(edit.path, edit.content);
+    await toggleExpand();
   });
   box.append(head);
   return box;
@@ -2379,7 +2563,7 @@ function buildMcpToolBlock(call) {
   const head = document.createElement("button");
   head.type = "button";
   head.className = "tool-row-head";
-  head.setAttribute("aria-expanded", "false");
+  head.setAttribute("aria-expanded", String(consequential));
   head.title = d.href || call.name || "";
   head.innerHTML =
     `<span class="tool-ico" aria-hidden="true">${TOOL_ICONS[d.icon]}</span>` +
@@ -2391,7 +2575,11 @@ function buildMcpToolBlock(call) {
   head.querySelector(".tool-detail").textContent = d.detail;
 
   const body = document.createElement("div");
-  body.className = "tool-body hidden";
+  const isWorkspaceCall = call.server === "workspace" || String(call.name || "").startsWith("workspace__");
+  const consequential = tool === "run_command"
+    || (isWorkspaceCall && ["edit_file", "apply_patch", "move_file"].includes(tool))
+    || (!isWorkspaceCall && !["fetch_url", "search_internet"].includes(tool));
+  body.className = `tool-body${consequential ? "" : " hidden"}`;
   const preview = buildToolPreview(call, args);
   if (preview) {
     body.append(preview);
@@ -2417,6 +2605,7 @@ function buildMcpToolBlock(call) {
     row.classList.toggle("open", open);
   });
 
+  row.classList.toggle("open", consequential);
   row.append(head, body);
   row._desc = d;
   row._out = out;
@@ -2436,9 +2625,9 @@ function toolFileButton(path, label) {
   btn.className = "tool-file-path";
   btn.textContent = label || path;
   btn.title = `Open ${path}`;
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     if (!workspace || !workspace.files.has(path)) return;
-    openWorkspaceFile(path);
+    await openWorkspaceFile(path);
   });
   return btn;
 }
@@ -2802,18 +2991,29 @@ async function renderAssistantFinal(body, text) {
 
 /* ---------------- chat ---------------- */
 
-async function sendCurrent() {
+let lastSubmittedRequest = null;
+
+function retryLastPrompt() {
+  const snapshot = lastSubmittedRequest;
+  if (busy || !snapshot) return;
+  chatHistory.splice(snapshot.historyLength);
+  const messages = [...els.messages.querySelectorAll(".msg")];
+  messages.slice(-2).forEach((message) => message.remove());
+  sendCurrent(snapshot);
+}
+
+async function sendCurrent(retryRequest = null) {
   if (!currentUser) {
     addMsg("system", "Please sign in to use Meteor — authentication required.");
     showAuthOverlay();
     return;
   }
-  const raw = els.input.value;
+  const raw = retryRequest ? retryRequest.text : els.input.value;
   let text = raw.trim();
-  const hasImages = pendingImages.length > 0;
-  if ((!text && !hasImages && !attachedFiles.length) || busy) return;
+  const hasImages = retryRequest ? retryRequest.pendingImages.length > 0 : pendingImages.length > 0;
+  if ((!text && !hasImages && !(retryRequest ? retryRequest.attachments.length : attachedFiles.length)) || busy) return;
   // slash commands only when no images
-  if (!hasImages) {
+  if (!retryRequest && !hasImages) {
     if (text === "/clear" || text === "/new") {
       els.input.value = "";
       autoSizeInput();
@@ -2823,7 +3023,7 @@ async function sendCurrent() {
     if (text === "/help") {
       els.input.value = "";
       autoSizeInput();
-      addMsg("system", "/model [name] — switch model (sunlight-2.1)\n/reasoning [default|minimal|low|medium|high|xhigh] — set reasoning effort (current: " + effortLabel(currentReasoningEffort) + ")\n/clear — clear chat\n/help — show this" + (window.meteorExt?.helpLines?.() || ""));
+      addMsg("system", "/model [name] — switch model (glm-5.4)\n/reasoning [default|minimal|low|medium|high|xhigh] — set reasoning effort (current: " + effortLabel(currentReasoningEffort) + ")\n/clear — clear chat\n/help — show this" + (window.meteorExt?.helpLines?.() || ""));
       return;
     }
     if (text === "/model" || text.startsWith("/model ")) {
@@ -2832,7 +3032,7 @@ async function sendCurrent() {
       autoSizeInput();
       if (!target) {
         const cur = models.find((m) => m.key === currentModel);
-        addMsg("system", `Current: ${cur ? `${cur.name}${""}` : currentModel} (${currentModel}) · reasoning: ${effortLabel(currentReasoningEffort)}. Available models: ${models.map((m) => `${m.key} (${m.name}${""})`).join(", ")} · reasoning: default, ${REASONING_EFFORTS.join(", ")}`);
+        addMsg("system", `Current: ${cur ? `${cur.name}${""}` : currentModel} (${currentModel}) · reasoning: ${effortLabel(currentReasoningEffort)}. Available models: ${models.map((m) => `${m.key} (${m.name})`).join(", ")} · reasoning: default, ${REASONING_EFFORTS.join(", ")}`);
       } else {
         const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
         let f = models.find((m) => m.key.toLowerCase() === target.toLowerCase() || m.name.toLowerCase() === target.toLowerCase());
@@ -2841,7 +3041,7 @@ async function sendCurrent() {
           currentModel = f.key;
           els.modelSelect.value = currentModel;
           localStorage.setItem("meteor:chatModel", currentModel);
-          addMsg("system", `switched to ${f.name}${f.key === "sunlight-2-pro" ? " (Unlimited)" : ""} · reasoning: ${effortLabel(currentReasoningEffort)}`);
+          addMsg("system", `switched to ${f.name} · reasoning: ${effortLabel(currentReasoningEffort)}`);
         } else {
           addMsg("system", `Unknown model "${target}". Available: ${models.map((m) => m.key).join(", ")}`);
         }
@@ -2869,7 +3069,7 @@ async function sendCurrent() {
     }
   }
   // extension slash commands expand into their prompt template
-  if (!hasImages) {
+  if (!retryRequest && !hasImages) {
     const expanded = window.meteorExt?.expandCommand?.(text);
     if (expanded) text = expanded;
   }
@@ -2886,11 +3086,11 @@ async function sendCurrent() {
     }
   }
   // capture uploads + @attachments before clearing
-  const imgs = [...pendingImages];
+  const imgs = retryRequest ? retryRequest.pendingImages.map((image) => ({ ...image })) : [...pendingImages];
   const sentMedia = imgs.map((i) => ({ kind: i.kind, url: i.dataUrl, name: i.name }));
-  const attachList = [...attachedFiles];
+  const attachList = retryRequest ? retryRequest.attachments.map((file) => ({ ...file })) : [...attachedFiles];
   // resolve @tokens typed manually (never picked from the popup) into attachments
-  for (const tok of extractMentionTokens(text)) {
+  for (const tok of retryRequest ? [] : extractMentionTokens(text)) {
     if (attachList.some((f) => f.path === tok)) continue;
     const p = resolveMentionToPath(tok);
     if (p && !attachList.some((f) => f.path === p) && attachList.length < MAX_ATTACHED) {
@@ -2901,9 +3101,11 @@ async function sendCurrent() {
       if (content != null) attachList.push({ path: p, content });
     }
   }
-  els.input.value = "";
-  clearPendingImages();
-  clearAttachedFiles();
+  if (!retryRequest) {
+    els.input.value = "";
+    clearPendingImages();
+    clearAttachedFiles();
+  }
   hideMentionPopup();
   autoSizeInput();
   let userContent;
@@ -2919,6 +3121,14 @@ async function sendCurrent() {
   } else {
     userContent = text;
   }
+  const historyLength = chatHistory.length;
+  lastSubmittedRequest = retryRequest || {
+    text,
+    pendingImages: imgs.map((image) => ({ ...image })),
+    attachments: attachList.map((file) => ({ ...file })),
+    historyLength,
+  };
+  if (retryRequest) lastSubmittedRequest.historyLength = historyLength;
   chatHistory.push({ role: "user", content: userContent, ...(attachList.length ? { attachments: attachList } : {}) });
   addMsg("user", text, { media: sentMedia, attachments: attachList, chatIndex: chatHistory.length - 1 });
   // meteor_projects: create on first message for this folder
@@ -2974,7 +3184,10 @@ async function sendCurrent() {
     if (msg && msg.includes("Quota exceeded")) {
       refreshQuotaStatus();
     }
+    streamStopped = true;
+    activeStop = null;
     setBusy(false);
+    setTaskPhase("failed", msg || "Task failed. Review the message and retry.");
   };
   let acc = "";
   function stripWritesForDisplay(s){
@@ -2996,13 +3209,29 @@ async function sendCurrent() {
     }
   }
   const toolBlocks = new Map();
+  const toolCommands = new Map();
   const turnChanges = new Map();
+  const testRuns = [];
+  const pendingApprovalIds = new Set();
   let pendingApprovals = 0;
   const onToolCallUI = (call) => {
     bump();
     const id = call.id || call.tool || call.name || `${Date.now()}`;
+    const tool = call.tool || call.name || "unknown";
+    let args = {};
+    try { args = call.parsedArgs ?? JSON.parse(call.arguments || "{}"); } catch {}
+    if (tool === "run_command") toolCommands.set(id, String(args.command || args.cmd || "").trim());
+    taskToolCount++;
+    if (call.server === "workspace" && ["edit_file", "apply_patch", "move_file"].includes(tool)) {
+      setTaskPhase("editing", `Applying workspace changes · ${tool}`);
+    } else if (tool === "run_command") {
+      const command = String(args.command || args.cmd || "");
+      setTaskPhase(isTestCommand(command) ? "testing" : "editing", isTestCommand(command) ? `Running verification · ${command}` : `Running command · ${command}`);
+    } else {
+      setTaskPhase("planning", `Using ${call.server || "tool"} · ${tool}`);
+    }
     if (toolBlocks.has(id)) return;
-    const block = buildMcpToolBlock({ id, server: call.server || "mcp", tool: call.tool || call.name || "unknown", name: call.name || `${call.server}__${call.tool}`, arguments: call.arguments || "{}", parsedArgs: call.parsedArgs });
+    const block = buildMcpToolBlock({ id, server: call.server || "mcp", tool, name: call.name || `${call.server}__${call.tool}`, arguments: call.arguments || "{}", parsedArgs: call.parsedArgs });
     toolBlocks.set(id, block);
     toolsDiv.append(block);
     els.messages.scrollTop = els.messages.scrollHeight;
@@ -3010,15 +3239,23 @@ async function sendCurrent() {
   const onToolApprovalUI = (req) => {
     bump();
     pendingApprovals++;
+    pendingApprovalIds.add(req.approvalId);
+    phaseBeforeApproval = taskPhase === "waiting" ? phaseBeforeApproval : taskPhase;
+    setTaskPhase("waiting", `Review shell command in ${req.cwd || "."}`);
     const block = toolBlocks.get(req.toolCallId) || [...toolBlocks.values()].slice(-1)[0];
     const card = document.createElement("div");
     card.className = "tool-approval";
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", "Shell command approval");
     const label = document.createElement("div");
     label.className = "tool-approval-label";
-    label.textContent = `Approve command${req.cwd && req.cwd !== "." ? ` in ${req.cwd}` : ""}?`;
+    label.textContent = `Approve shell command${req.cwd && req.cwd !== "." ? ` in ${req.cwd}` : ""}?`;
     const cmdPre = document.createElement("pre");
     cmdPre.className = "tool-approval-cmd";
     cmdPre.textContent = `$ ${req.command || ""}`;
+    const approvalMeta = document.createElement("p");
+    approvalMeta.className = "tool-approval-meta";
+    approvalMeta.textContent = `Working directory: ${req.cwd || "."}. Review the full command before allowing it. This can change files or trigger external side effects.`;
     const actions = document.createElement("div");
     actions.className = "tool-approval-actions";
     const mkBtn = (text, decision, cls) => {
@@ -3030,8 +3267,13 @@ async function sendCurrent() {
         if (card.dataset.decided) return;
         card.dataset.decided = decision;
         pendingApprovals = Math.max(0, pendingApprovals - 1);
+        pendingApprovalIds.delete(req.approvalId);
         bump();
         actions.innerHTML = `<span class="tool-approval-state ${decision}">${decision === "deny" ? "Denied" : decision === "allow-session" ? "Allowed for session" : "Allowed"}</span>`;
+        if (pendingApprovals === 0) {
+          if (decision === "deny") setTaskPhase(phaseBeforeApproval, "Command denied; continuing without it");
+          else setTaskPhase(toolCommands.get(req.toolCallId) && isTestCommand(toolCommands.get(req.toolCallId)) ? "testing" : phaseBeforeApproval, decision === "deny" ? "Continuing" : "Command approved; waiting for result");
+        }
         window.meteorAPI.approveTool(req.approvalId, decision);
       });
       return b;
@@ -3041,7 +3283,7 @@ async function sendCurrent() {
       mkBtn("Allow in session", "allow-session", "secondary"),
       mkBtn("Deny", "deny", "danger"),
     );
-    card.append(label, cmdPre, actions);
+    card.append(label, cmdPre, approvalMeta, actions);
     if (block) {
       const bodyEl = block.querySelector(".tool-body");
       const headEl = block.querySelector(".tool-row-head");
@@ -3065,14 +3307,32 @@ async function sendCurrent() {
     if (!res.isError && res.structured && res.structured.kind !== "git_status") {
       recordTurnCheckpointChanges(res.structured, turnChanges);
     }
+    const command = toolCommands.get(res.id) || (res.structured && typeof res.structured === "object" ? String(res.structured.command || "") : "");
+    if (res.tool === "run_command" && command && isTestCommand(command)) {
+      const structured = res.structured && typeof res.structured === "object" ? res.structured : {};
+      const ok = !res.isError && structured.ok !== false && structured.timedOut !== true && (structured.exitCode === undefined || structured.exitCode === null || structured.exitCode === 0);
+      testRuns.push({ command, ok });
+      taskTestCount = testRuns.length;
+    }
+    taskChangeCount = turnChanges.size;
+    setTaskPhase(res.isError ? taskPhase : buildMode === "plan" ? "planning" : "editing", res.isError ? `Tool reported an error · ${res.tool || "tool"}` : `${turnChanges.size} file${turnChanges.size === 1 ? "" : "s"} changed · ${testRuns.length} verification check${testRuns.length === 1 ? "" : "s"}`);
     // also log to terminal history for context
     pushTerminalLog(`${res.server || "mcp"}:${res.tool || ""}`, typeof res.result === "string" ? res.result : JSON.stringify(res.result), res.isError ? 1 : 0);
   };
+  let streamStopped = false;
+  let stopStream = () => {};
+  const pendingApprovalIdsForCleanup = pendingApprovalIds;
   setBusy(true);
-  const stop = window.meteorAPI.stream(
+  setTaskPhase("planning", buildMode === "plan" ? "Planning without changing workspace files" : "Understanding the task and planning next steps");
+  taskStartedAt = Date.now();
+  taskToolCount = 0;
+  taskChangeCount = 0;
+  taskTestCount = 0;
+  stopStream = window.meteorAPI.stream(
     { modelKey: currentModel, reasoningEffort: currentReasoningEffort, mode: buildMode, messages: [{ role: "system", content: buildSystemMessage() }, ...chatHistory.map((m, i, all) => expandMessageForApi(m, i === all.length - 1))] },
     {
       onChunk: (delta) => {
+        if (streamStopped) return;
         bump();
         acc += delta;
         refreshLiveFiles();
@@ -3086,6 +3346,7 @@ async function sendCurrent() {
         els.messages.scrollTop = els.messages.scrollHeight;
       },
       onReasoning: (delta) => {
+        if (streamStopped) return;
         bump();
         if (!delta) return;
         if (reasoningBox.classList.contains("hidden")) {
@@ -3101,9 +3362,9 @@ async function sendCurrent() {
         if (statusEl) statusEl.textContent = `thinking… ${((Date.now() - reasoningStart) / 1000).toFixed(0)}s`;
         els.messages.scrollTop = els.messages.scrollHeight;
       },
-      onToolCall: onToolCallUI,
-      onToolResult: onToolResultUI,
-      onToolApproval: onToolApprovalUI,
+      onToolCall: (call) => { if (!streamStopped) onToolCallUI(call); },
+      onToolResult: (result) => { if (!streamStopped) onToolResultUI(result); },
+      onToolApproval: (request) => { if (!streamStopped) onToolApprovalUI(request); },
       onToolInfo: (info) => {
         bump();
         if (info && info.count) {
@@ -3119,6 +3380,7 @@ async function sendCurrent() {
         // optional streaming of tool args — ignore for now, tool_call will come as complete
       },
       onDone: async (data) => {
+        if (streamStopped) return;
         if (activityWatch) { clearInterval(activityWatch); activityWatch = null; }
         bump();
         // finalize reasoning
@@ -3159,10 +3421,10 @@ async function sendCurrent() {
         if (savedReasoningBox) body.prepend(savedReasoningBox);
         // re-append toolsDiv after renderAssistantFinal cleared body — re-add tools
         if (toolsDiv.childNodes.length) body.append(toolsDiv);
-        if (turnChanges.size > 0) {
-          const checkpointBar = buildTurnCheckpointBar(turnChanges);
-          if (checkpointBar) body.append(checkpointBar);
-        }
+        const checkpointBar = buildTurnCheckpointBar(turnChanges, testRuns);
+        body.append(checkpointBar);
+        taskChangeCount = turnChanges.size;
+        taskTestCount = testRuns.length;
         chatHistory.push({ role: "assistant", content: acc });
         if (chatHistory.length > 80) chatHistory.splice(0, chatHistory.length - 80);
         // persist to meteor_projects
@@ -3179,19 +3441,40 @@ async function sendCurrent() {
             }).catch(e=> console.warn("title generation", e?.message || String(e)));
           }
         }
+        streamStopped = true;
+        activeStop = null;
         setBusy(false);
+        const passed = testRuns.filter((t) => t.ok).length;
+        const failed = testRuns.length - passed;
+        setTaskPhase("done", `${turnChanges.size} file${turnChanges.size === 1 ? "" : "s"} changed · ${passed} verification check${passed === 1 ? "" : "s"} passed · ${failed} failed`);
+        updateTaskControls();
         refreshGitStatus();
         if (data?.quota) refreshQuotaStatus(data.quota);
         else refreshQuotaStatus();
         els.messages.scrollTop = els.messages.scrollHeight;
       },
       onError: (msg) => {
-        failStream(msg);
+        if (!streamStopped) failStream(msg);
       },
     },
   );
+  activeStop = () => {
+    if (streamStopped) return;
+    streamStopped = true;
+    if (activityWatch) { clearInterval(activityWatch); activityWatch = null; }
+    for (const approvalId of pendingApprovalIdsForCleanup) {
+      try { window.meteorAPI.approveTool(approvalId, "deny"); } catch {}
+    }
+    pendingApprovalIdsForCleanup.clear();
+    pendingApprovals = 0;
+    try { stopStream(); } catch {}
+    activeStop = null;
+    setBusy(false);
+    setTaskPhase("stopped", "Stopped — no new steps will run; a command already running may finish");
+  };
   // watchdog: if the main process goes silent (hung stream/tool), unfreeze the UI
   activityWatch = setInterval(() => {
+    if (streamStopped) return;
     if (pendingApprovals > 0) {
       bump();
       return;
@@ -3199,11 +3482,18 @@ async function sendCurrent() {
     if (Date.now() - lastActivity > 90000) {
       const w = activityWatch; activityWatch = null;
       if (w) clearInterval(w);
-      try { stop(); } catch {}
+      try { stopStream(); } catch {}
       failStream("No response for 90s — the request stalled (possibly a plugin tool or server hung). Send a new message to retry.");
     }
   }, 5000);
 }
+
+document.getElementById("task-stop")?.addEventListener("click", stopActiveStream);
+document.getElementById("task-retry")?.addEventListener("click", retryLastTask);
+document.getElementById("task-review")?.addEventListener("click", reviewLatestDiff);
+document.getElementById("task-revert")?.addEventListener("click", revertLatestTurn);
+window.addEventListener("meteor:retry-last-task", () => retryLastPrompt());
+setTaskPhase("idle", "Start a task to see progress and verification");
 
 function autoSizeInput() {
   els.input.style.height = "auto";
@@ -3857,7 +4147,13 @@ async function saveFromForm(e) {
 
 async function deleteCurrentMcp() {
   if (!mcpEditing) return;
-  if (!confirm(`Delete plugin "${mcpEditing}"?`)) return;
+  if (!(await window.confirmDialog({
+    title: "Delete plugin?",
+    message: `Remove “${mcpEditing}” and its saved configuration? This cannot be undone.`,
+    preview: mcpEditing,
+    confirmLabel: "Delete plugin",
+    danger: true,
+  }))) return;
   const errEl = document.getElementById("mcp-form-error");
   const next = { ...mcpServers };
   delete next[mcpEditing];
@@ -4360,7 +4656,7 @@ function initChatContextMenu(){
         const idxAttr = target.element.dataset.chatIndex;
         let idx = idxAttr !== undefined && idxAttr !== "" ? parseInt(idxAttr,10) : -1;
         if (idx >=0 && idx < chatHistory.length){
-          if (!confirm("Delete this chat message?")) return;
+          if (!(await window.confirmDialog({ title: "Delete message?", message: "This message will be removed from this chat.", confirmLabel: "Delete message", danger: true }))) return;
           chatHistory.splice(idx, 1);
           target.element.remove();
           // re-index remaining
@@ -4382,13 +4678,13 @@ function initChatContextMenu(){
           updateCenterVisibility();
         } else {
           // fallback: just remove DOM
-          if (confirm("Delete this message?")) target.element.remove();
+          if (await window.confirmDialog({ title: "Delete message?", message: "This message will be removed from the view.", confirmLabel: "Delete message", danger: true })) target.element.remove();
         }
       } else if (target.type==="history" || target.type==="project"){
         const pid = target.projectId;
         if (!pid) return;
         if (target.type==="history"){
-          if (!target.chatId || !confirm("Delete this chat? This cannot be undone.")) return;
+          if (!target.chatId || !(await window.confirmDialog({ title: "Delete chat?", message: "This chat and its messages cannot be recovered.", confirmLabel: "Delete chat", danger: true }))) return;
           try{
             await window.meteorAPI.chats.delete(pid, target.chatId);
             chatsCache.set(pid, (chatsCache.get(pid) || []).filter((c) => c.id !== target.chatId));
@@ -4401,7 +4697,7 @@ function initChatContextMenu(){
             renderProjects();
           }catch(err){ addMsg("system", String(err)); }
         } else if (target.type==="project"){
-          if (!confirm("Delete this project? This cannot be undone.")) return;
+          if (!(await window.confirmDialog({ title: "Delete project?", message: "This project, its chats, and associated app data cannot be recovered. Workspace files are not deleted.", confirmLabel: "Delete project", danger: true }))) return;
           try{ await window.meteorAPI.projects.delete(pid); }catch(err){ addMsg("system", String(err)); return; }
           chatsCache.delete(pid);
           if (currentProjectId===pid){ setCurrentChat(null, null); chatHistory=[]; els.messages.innerHTML=""; updateCenterVisibility(); }
@@ -4588,7 +4884,7 @@ async function init() {
     }
   }
   models = info.models || [];
-  currentModel = info.defaultModel && models.find((m) => m.key === info.defaultModel) ? info.defaultModel : models[0]?.key || "sunlight-2.1";
+  currentModel = info.defaultModel && models.find((m) => m.key === info.defaultModel) ? info.defaultModel : models[0]?.key || "glm-5.4";
 
   const savedChatModel = localStorage.getItem("meteor:chatModel");
   if (savedChatModel && models.find((m) => m.key === savedChatModel)) currentModel = savedChatModel;
@@ -4608,7 +4904,7 @@ async function init() {
     const prevM = models.find((x) => x.key === prev);
     if (m && prev !== currentModel) {
       const re = currentReasoningEffort ? ` · reasoning ${effortLabel(currentReasoningEffort)}` : "";
-      addMsg("system", `switched to ${m.name}${""}${prevM ? ` from ${prevM.name}` : ""}${re}`);
+      addMsg("system", `switched to ${m.name}${prevM ? ` from ${prevM.name}` : ""}${re}`);
     }
   });
 
@@ -4658,7 +4954,7 @@ async function init() {
   const welcome = document.createElement("div");
   welcome.className = "msg assistant";
   welcome.style.display = "none";
-  welcome.innerHTML = `<div class="msg-head"><span style="color:var(--accent);display:inline-flex;vertical-align:middle"><svg width="8" height="8" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="currentColor"/></svg></span> meteor</div><div class="msg-body tui-box">┌─ <span class="hl"><span style="display:inline-flex;vertical-align:middle"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l2.4 7.2H22l-6.2 4.5 2.4 7.3L12 16.5 5.8 21l2.4-7.3L2 9.2h7.6z"/></svg></span> meteor</span> <span class="fg">v${esc(info.version || "0.2.0")}</span> ──────────────────────┐\n│  AI coding assistant                                  │\n│  <span class="fg">Sunlight 2.1</span>                                          │\n└────────────────────────────────────────────┘\n\nAsk anything. Open a folder (<span class="fg">⌘⇧O</span>) and Meteor can read your whole codebase.\n<span class="fg">Build</span> writes files automatically (overwrites ask to apply) · <span class="fg">Plan</span> only previews — toggle at the top.</div>`;
+  welcome.innerHTML = `<div class="msg-head"><span style="color:var(--accent);display:inline-flex;vertical-align:middle"><svg width="8" height="8" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="currentColor"/></svg></span> meteor</div><div class="msg-body tui-box">┌─ <span class="hl"><span style="display:inline-flex;vertical-align:middle"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l2.4 7.2H22l-6.2 4.5 2.4 7.3L12 16.5 5.8 21l2.4-7.3L2 9.2h7.6z"/></svg></span> meteor</span> <span class="fg">v${esc(info.version || "0.2.0")}</span> ──────────────────────┐\n│  AI coding assistant                                  │\n│  <span class="fg">Mercur 1.0</span>                                          │\n└────────────────────────────────────────────┘\n\nAsk anything. Open a folder (<span class="fg">⌘⇧O</span>) and Meteor can read your whole codebase.\n<span class="fg">Build</span> writes files automatically (overwrites ask to apply) · <span class="fg">Plan</span> only previews — toggle at the top.</div>`;
   els.messages.append(welcome);
   // greeting time-of-day
   const greetingEl = document.getElementById("greeting");
@@ -4794,7 +5090,7 @@ async function init() {
   const _rp = renderProjects;
   renderProjects = function(){ _rp(); setTimeout(applyChatSearchFilter, 0); };
   // send btn
-  $("#send-btn")?.addEventListener("click", sendCurrent);
+  $("#send-btn")?.addEventListener("click", () => { sendCurrent(); });
   // ── Image upload (+ button) ──
   const imageInput = document.getElementById("image-input");
   const composerCard = document.getElementById("composer-card");
@@ -4896,7 +5192,7 @@ async function init() {
   $("#btn-new")?.addEventListener("click", newFile);
   $("#btn-folder")?.addEventListener("click", openWorkspace);
   $("#btn-ws-refresh")?.addEventListener("click", refreshWorkspace);
-  $("#btn-ws-close")?.addEventListener("click", closeWorkspace);
+  $("#btn-ws-close")?.addEventListener("click", () => { closeWorkspace(); });
   $("#btn-undo")?.addEventListener("click", undoLast);
   $("#git-refresh")?.addEventListener("click", refreshGitStatus);
 

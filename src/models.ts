@@ -1,5 +1,5 @@
 export type Protocol = "chat" | "responses";
-export type Provider = "zen" | "mercury" | "tokenrouter" | "orcarouter" | "openrouter" | "apinex" | "outrun";
+export type Provider = "zen" | "mercury" | "tokenrouter" | "orcarouter" | "openrouter" | "apinex" | "outrun" | "bansos";
 
 export interface MeteorModel {
   key: string;
@@ -16,28 +16,42 @@ export interface MeteorModel {
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 
+export const BANSOS_BASE_URL = "https://bansos.gratis/v1";
+
 export const MODELS: Record<string, MeteorModel> = {
-  "sunlight-2.1": {
-    key: "sunlight-2.1",
-    name: "Sunlight 2.1",
-    zenId: "outrun/glm-5.3-flash-uncensored",
-    apiModel: "glm-5.3-flash-uncensored",
+  "glm-5.4": {
+    key: "glm-5.4",
+    name: "Mercur 1.0",
+    zenId: "glm-5.4",
+    apiModel: "glm-5.4",
     protocol: "chat",
-    provider: "outrun",
-    baseUrl: "https://api.outrun.to/v1",
-    description: "Sunlight 2.1",
+    provider: "bansos",
+    baseUrl: BANSOS_BASE_URL,
+    description: "Mercur 1.0 — GLM 5.4 via Bansos",
+    inputs: [],
+  },
+  "gpt-6.2-astra": {
+    key: "gpt-6.2-astra",
+    name: "astra Jupiter 1.0",
+    zenId: "gpt-6.2-astra",
+    apiModel: "gpt-6.2-astra",
+    protocol: "chat",
+    provider: "bansos",
+    baseUrl: BANSOS_BASE_URL,
+    description: "astra Jupiter 1.0 — GPT 6.2 Astra via Bansos",
     inputs: [],
   },
 };
 
 // Models that were removed, mapped to their replacement so saved settings keep working.
 const RETIRED_MODELS: Record<string, string> = {
-  "sunlight-2": "sunlight-2.1",
-  "sunlight-2-pro": "sunlight-2.1",
-  "sunlight-2-lite": "sunlight-2.1",
+  "sunlight-2": "glm-5.4",
+  "sunlight-2.1": "glm-5.4",
+  "sunlight-2-pro": "glm-5.4",
+  "sunlight-2-lite": "glm-5.4",
 };
 
-// Reasoning efforts supported by Sunlight 2.1.
+// Reasoning efforts exposed in the UI; unsupported provider values are not forwarded.
 // "" = Default (model default, nothing sent). Ordered low → high.
 export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 export type ReasoningEffortValue = (typeof REASONING_EFFORTS)[number];
@@ -49,7 +63,7 @@ export const REASONING_EFFORT_LABELS: Record<ReasoningEffortValue, string> = {
   xhigh: "XHigh",
 };
 
-export const DEFAULT_MODEL = "sunlight-2.1";
+export const DEFAULT_MODEL = "glm-5.4";
 
 export function resolveModel(input: string | undefined): MeteorModel {
   if (!input) return MODELS[DEFAULT_MODEL];

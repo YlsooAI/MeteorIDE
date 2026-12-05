@@ -51,6 +51,20 @@ app.whenReady().then(() => {
 
 type ToolApprovalDecision = "allow" | "allow-session" | "deny";
 const pendingToolApprovals = new Map<string, (decision: ToolApprovalDecision) => void>();
+const activeStreams = new Map<string, AbortController>();
+
+ipcMain.handle("meteor:cancel", (_event, payload: { id?: string }) => {
+  const id = payload?.id;
+  if (!id) return { ok: false };
+  activeStreams.get(id)?.abort();
+  const prefix = `${id}-`;
+  for (const [approvalId, resolve] of pendingToolApprovals) {
+    if (!approvalId.startsWith(prefix)) continue;
+    pendingToolApprovals.delete(approvalId);
+    try { resolve("deny"); } catch {}
+  }
+  return { ok: true };
+});
 const sessionApprovedCommands = new Set<string>();
 
 function resolveAllPendingApprovalsAsDeny(): void {
@@ -250,15 +264,21 @@ ipcMain.handle(
   "meteor:complete",
   async (event, payload: { id: string; modelKey?: string; reasoningEffort?: string; mode?: "plan" | "build"; messages: Message[]; apiKey?: string }) => {
     const { id } = payload;
+    const controller = new AbortController();
+    activeStreams.set(id, controller);
     const send = (channel: string, data?: unknown) => {
-      if (!event.sender.isDestroyed()) event.sender.send(`${channel}:${id}`, data);
+      if (controller.signal.aborted || event.sender.isDestroyed()) return;
+      event.sender.send(`${channel}:${id}`, data);
     };
     // hard guarantee: never leave the renderer busy forever
     let settled = false;
     const overallWatchdog = setTimeout(() => {
       if (!settled) { settled = true; send("meteor:error", "Request timed out (15 min limit). Try again or check your MCP servers."); }
     }, 15 * 60 * 1000);
-    const finish = () => { if (!settled) { settled = true; clearTimeout(overallWatchdog); } };
+    const finish = () => {
+      if (!settled) { settled = true; clearTimeout(overallWatchdog); }
+      activeStreams.delete(id);
+    };
     try {
       const model = resolveModel(payload.modelKey ?? DEFAULT_MODEL);
       const apiKey = resolveModelKey(model.provider, payload.apiKey);
@@ -348,7 +368,9 @@ ipcMain.handle(
           onDelta: (text) => send("meteor:chunk", text),
           onReasoningDelta: (text) => send("meteor:reasoning", text),
           onToolCallDelta: (delta) => send("meteor:tool_delta", delta),
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) { finish(); return; }
         finalText = result.text;
         if (result.reasoning) finalReasoning = finalReasoning ? finalReasoning + "\n" + result.reasoning : result.reasoning;
         if (result.usage) await recordTokenUsageServer(result.usage.totalTokens, isFree);
@@ -358,8 +380,10 @@ ipcMain.handle(
           send("meteor:tool_call", { id: tc.id, server: tc.server, tool: tc.toolName, name: tc.name, arguments: tc.arguments, parsedArgs: tc.parsedArgs });
         }
         // Execute tools (workspace, web, or MCP tools, each capped with timeout)
+        if (controller.signal.aborted) { finish(); return; }
         const toolResults: Array<{ tool_call_id: string; content: string }> = [];
         for (const tc of result.toolCalls) {
+          if (controller.signal.aborted) { finish(); return; }
           try {
             let text = "";
             let isError = false;
@@ -430,6 +454,7 @@ ipcMain.handle(
             send("meteor:tool_result", { id: tc.id, server: tc.server, tool: tc.toolName, result: msg, isError: true });
           }
         }
+        if (controller.signal.aborted) { finish(); return; }
         // Append assistant tool_calls + tool results for next iteration
         messages = [
           ...messages,
@@ -450,6 +475,7 @@ ipcMain.handle(
       });
       finish();
     } catch (err) {
+      if (controller.signal.aborted) { finish(); return; }
       const msg =
         err instanceof QuotaExceededError
           ? `Quota exceeded: ${err.message}`

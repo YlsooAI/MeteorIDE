@@ -147,6 +147,7 @@ export function resolveOutrunKey(cliKey?: string): string | undefined {
 }
 
 export function resolveModelKey(provider: string | undefined, cliKey?: string): string | undefined {
+  if (provider === "bansos") return cliKey ?? process.env.BANSOS_API_KEY ?? resolveApiKey();
   if (provider === "openrouter") return resolveOpenRouterKey(cliKey);
   if (provider === "apinex") return resolveApinexKey(cliKey);
   if (provider === "outrun") return resolveOutrunKey(cliKey);
@@ -158,6 +159,8 @@ export function resolveModelKey(provider: string | undefined, cliKey?: string): 
 
 export function modelKeyHint(provider: string | undefined): string {
   switch (provider) {
+    case "bansos":
+      return "Set BANSOS_API_KEY, METEOR_API_KEY, or run: meteor auth set <key>";
     case "openrouter":
       return "Set OPENROUTER_API_KEY, or run: meteor auth set-openrouter <key>";
     case "apinex":
@@ -211,6 +214,10 @@ export function saveOrcaRouterKey(key: string): void {
 
 export function isUsingFreeTier(cliKey?: string, provider?: string): boolean {
   if (cliKey) return false;
+  if (provider === "bansos") {
+    if (process.env.BANSOS_API_KEY || process.env.METEOR_API_KEY || process.env.OPENCODE_API_KEY) return false;
+    return !loadConfig().apiKey;
+  }
   if (provider === "openrouter") {
     // Without their own key, users share the embedded key and the Meteor free quota.
     if (process.env.OPENROUTER_API_KEY) return false;

@@ -83,7 +83,7 @@
           <button class="pm-item pm-danger hidden" id="auth-logout" type="button">Sign out</button>
           <div class="pm-sep"></div>
           <div class="version-row">
-            <span id="update-footer-version" title="Show what's new">v0.2.22</span>
+            <span id="update-footer-version" title="Show what's new">v0.2.27</span>
             <span id="update-footer-status"></span>
             <button id="check-update-btn" title="Check for updates">Check</button>
           </div>
@@ -128,6 +128,17 @@
         <button id="update-dismiss" class="icon-mini" title="Dismiss" aria-label="Dismiss"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
       </div>
 
+      <div id="task-state" class="task-state" data-phase="idle" role="status" aria-live="polite" aria-atomic="true">
+        <span id="task-phase-dot" class="task-phase-dot" aria-hidden="true"></span>
+        <div class="task-state-copy"><strong id="task-phase">Ready</strong><span id="task-detail">Start a task to see progress and verification</span></div>
+        <div class="task-state-actions">
+          <button id="task-stop" type="button" hidden>Stop</button>
+          <button id="task-retry" type="button" hidden>Retry</button>
+          <button id="task-review" type="button" hidden>Review diff</button>
+          <button id="task-revert" type="button" class="danger" hidden>Revert turn</button>
+        </div>
+      </div>
+
       <div id="messages"></div>
 
       <div id="center-stage">
@@ -149,12 +160,13 @@
           <input id="image-input" type="file" multiple hidden />
           <div id="upload-note" class="upload-note hidden" role="status" aria-live="polite"></div>
           <div class="cc-meta">
-            <div class="seg" id="mode-seg" title="Plan = preview only, Build = writes files">
-              <button class="seg-btn" data-mode="plan">Plan</button>
-              <button class="seg-btn active" data-mode="build">Build</button>
+            <div class="seg" id="mode-seg" role="group" aria-label="Task mode">
+              <button class="seg-btn" type="button" data-mode="plan" aria-pressed="false" title="Preview only; workspace edits are disabled">Plan</button>
+              <button class="seg-btn active" type="button" data-mode="build" aria-pressed="true" title="Apply workspace edits; shell commands require approval">Build</button>
             </div>
+            <span id="mode-hint" class="mode-hint">Build · edits applied in workspace</span>
             <span class="c-auto" style="display:none"><input type="checkbox" id="chk-auto" checked> auto</span>
-            <span class="cc-full" title="Access level">Full access</span>
+            <span id="access-level" class="cc-full" title="Full access in Build mode; Plan prevents workspace edits; shell commands require approval unless allowed for session">Full access</span>
             <span class="spacer"></span>
             <span class="dot dot-off cc-dot" aria-hidden="true"></span>
             <select id="model-select" title="Select model" aria-label="Model"></select>
@@ -456,6 +468,23 @@
     </div>
   </div>
 
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <form method="dialog">
+      <div class="confirm-heading">
+        <span class="confirm-icon" aria-hidden="true">!</span>
+        <div><h2 id="confirm-title">Confirm action</h2><p id="confirm-message"></p></div>
+      </div>
+      <div id="confirm-preview-wrap" class="confirm-preview-wrap" hidden>
+        <div id="confirm-preview-label" class="confirm-preview-label">Preview</div>
+        <pre id="confirm-preview" tabindex="0"></pre>
+      </div>
+      <div class="confirm-actions">
+        <button id="confirm-cancel" type="submit" value="cancel" class="confirm-cancel" autofocus>Cancel</button>
+        <button id="confirm-accept" type="submit" value="confirm" class="confirm-accept">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Changelog (shows once after each update) -->
   <div id="changelog-overlay" class="hidden" aria-hidden="true">
     <div id="changelog-backdrop"></div>
@@ -478,6 +507,7 @@
     </div>
   </div>
 
+  <script src="./confirm-dialog.js"></script>
   <script src="./renderer.js"></script>
   <script src="./extensions.js"></script>
 </body>

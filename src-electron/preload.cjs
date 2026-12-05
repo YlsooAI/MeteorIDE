@@ -73,6 +73,7 @@ contextBridge.exposeInMainWorld("meteorAPI", {
       ipcRenderer.removeAllListeners(`meteor:tool_delta:${id}`);
       ipcRenderer.removeAllListeners(`meteor:tool_approval:${id}`);
       active.forEach((a) => a.id === id && active.delete(a));
+      ipcRenderer.invoke("meteor:cancel", { id }).catch(() => {});
     };
   },
   approveTool: (approvalId, decision) => ipcRenderer.invoke("meteor:toolApproval", { approvalId, decision }),
